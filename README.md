@@ -1,11 +1,67 @@
+<div align="center">
+
 # vllm-dsv41-hetero-pp
 
-[中文说明](README_zh.md) | [Architecture](docs/ARCHITECTURE.md) | [Full Retrospective (EN)](docs/RETRO_EN.md) | [完整复盘 (ZH)](docs/RETRO_ZH.md)
+**Heterogeneous SM120 + SM80 Pipeline-Parallel vLLM Overlay for DeepSeek-V4.1-Flash**
 
-A production-hardened **vLLM overlay** for running **DeepSeek-V4.1-Flash** across **heterogeneous GPUs** (Blackwell SM120 + Ampere GA100/SM80) in a 5-stage pipeline without NVLink or P2P, achieving **2–3× throughput and capacity** with zero quality regression.
+*No NVLink · No P2P · 352 GB Heterogeneous VRAM · >10K tok/s Cold Prefill · 25B Input Tokens/Week*
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![vLLM Base](https://img.shields.io/badge/vLLM_Base-cf5cea2_%28v0.34%29-informational)](https://github.com/vllm-project/vllm)
+[![Humming](https://img.shields.io/badge/humming--kernels-0.1.19-informational)](https://github.com/vllm-project/humming)
+[![Hardware](https://img.shields.io/badge/Pipeline-SM120_%2B_4x_SM80_%28PP%3D5%29-success)](#reference-hardware--results)
+
+**English** | [**简体中文**](README_zh.md)
+
+[Architecture](docs/ARCHITECTURE.md) · [Humming Overlay](humming_overlay/README.md) · [Full Retrospective (EN)](docs/RETRO_EN.md) · [完整复盘 (ZH)](docs/RETRO_ZH.md)
+
+</div>
+
+---
+
+## Why This Project Exists
+
+Running full-context **DeepSeek-V4.1-Flash** (1M context, vision enabled, 3-layer DSpark speculative decoding, 189 GB Engram table) normally hits a hard VRAM wall on single cards while full 8×H100/B200 servers are prohibitively expensive.
+
+This repository releases our production-hardened **`v2r6f` vLLM overlay** that pairs **1× RTX PRO 6000 (Blackwell SM120, 96 GB)** with **4× CMP 170HX / GA100 (Ampere SM80, 64 GB / 70 SM each)** in a single workstation — **without NVLink or P2P** (~1.6 GB/s PCIe between stages) — achieving **2–3× throughput and concurrency** over the September launch baseline with **zero quality regression**.
+
+### Key Highlights
+
+1. **Break the VRAM wall with heterogeneous GPUs** — Combines Blackwell (96 GB) + 4× GA100 (64 GB each) into **352 GB heterogeneous VRAM** + 104K host-RAM KV blocks + NVMe-backed Engram, fitting 1M context, vision, and a **5.72M-token VRAM KV pool** in one workstation.
+2. **>10K tok/s long-context prefill without NVLink** — Pushes 128K cold prefill from 5,064 to **10,714 tok/s (2.1×)** and cuts 1M-token cold TTFT from 311 s to **104 s (3.0×)** over ~1.6 GB/s PCIe.
+3. **Production-grade concurrency with quality intact** — Sustains **8 concurrent heavy coding agents** (~186K average input tokens/request), **~560 tok/s** full-load aggregate decode, **25B input tokens/week** (97.8% prefix cache hit rate, ~0.7 s next-turn TTFT), **130M output tokens/week**, and up to **30,512 requests/day**, while holding **GPQA Diamond 93.4%** (NVIDIA reference: 92.8).
 
 > **Upstream base:** [`vllm/vllm-openai:nightly-cf5cea2da37d3dfed27d2e0aa3041c3e553c2d57`](https://github.com/vllm-project/vllm) (v0.34 branch point) + [`humming-kernels` 0.1.19](https://github.com/vllm-project/humming).  
 > **Scope:** Released as-is from our production `v2r6f` runtime (**160** modified/added `vllm/` modules + **5** `humming_overlay/` files + **8** unit test files). No model weights are included.
+
+---
+
+## System Overview
+
+```mermaid
+flowchart LR
+    API["API Server & B2 EngineCore<br/>P (Prefill) + D (Decode) Dual Channel<br/>Segment Tokenizer · GPU ∪ RAM Stitched KV"]
+    S0["PP0 · RTX PRO 6000 (SM120, 96 GB)<br/>Layers 0–11 · Embed · Vision · Disk Engram"]
+    S1["PP1 · GA100 / CMP 170HX (SM80, 64 GB)<br/>Layers 12–19 · SWA Tails"]
+    S2["PP2 · GA100 / CMP 170HX (SM80, 64 GB)<br/>Layers 20–26 · Trim Start (L20)"]
+    S3["PP3 · GA100 / CMP 170HX (SM80, 64 GB)<br/>Layers 27–33"]
+    S4["PP4 · GA100 / CMP 170HX (SM80, 64 GB)<br/>Layers 34–39 · DSpark Drafter · Sampler"]
+    RAM["Host RAM KV Tier (104K Blocks)<br/>Full-Duplex D2H/H2D · Paced Copy"]
+    NVME["NVMe Disk Engram (189 GB)<br/>Zero-Sync Host Hash · C Thread Pool"]
+
+    API --> S0
+    S0 -->|"Copy-Engine /dev/shm Ring"| S1
+    S1 -->|"Copy-Engine /dev/shm Ring"| S2
+    S2 -->|"Copy-Engine /dev/shm Ring"| S3
+    S3 -->|"Copy-Engine /dev/shm Ring"| S4
+    S4 -.->|"CUDA-Ordered SHM Sampling Relay"| S0
+    NVME --> S0
+    RAM <--> S0
+    RAM <--> S1
+    RAM <--> S2
+    RAM <--> S3
+    RAM <--> S4
+```
 
 ---
 
@@ -26,8 +82,6 @@ Tested on a single workstation (**1× RTX PRO 6000 Blackwell 96 GB + 4× CMP 170
 
 *\*Baseline 214 tok/s is synthetic 6-way concurrency; final ~560 tok/s is observed 8-seat production traffic.*
 
-In real production traffic (8 concurrent coding-agent seats, ~186K average input tokens per request), this single workstation sustains **25B input tokens/week** (**97.8%** prefix cache hit rate, ~0.7 s next-turn TTFT), **130M output tokens/week**, and up to **30,512 requests/day**.
-
 ---
 
 ## Six Optimization Lines → Code Map
@@ -40,6 +94,28 @@ In real production traffic (8 concurrent coding-agent seats, ~186K average input
 | **4** | **Long-context prefill (>10K tok/s)** | Row-parallel compressed-KV gather on SM80; block-level top-k pre-filtering; QG=2 & INT8 sparse indexer; zero-sync host-hashed disk Engram with persistent C thread pool & async H2D. | `vllm_overlay/models/deepseek_v41/common/ops/dsv41_g12a_gather.py`, `vllm_overlay/models/deepseek_v41/common/engram_neon.py`, `vllm_overlay/model_executor/layers/dsv41_idx_topk_blocks.py`, `vllm_overlay/v1/attention/ops/mqa_logits_triton.py` |
 | **5** | **Three-tier KV cache & VRAM budget** | 5.72M-token VRAM pool + full-duplex Host RAM tier with `GPU ∪ RAM` stitched lookup + cached SWA tails (Route C, layers 0–20); segment-cached tokenizer; bounded SM120 temporary buffers & allocator retry telemetry. | `vllm_overlay/dsv41/kv/`, `vllm_overlay/dsv41/frontend/billing.py`, `vllm_overlay/renderers/dsv41_token_cache.py`, `vllm_overlay/v1/worker/gpu/dsv41_kvx.py` |
 | **6** | **Decode step & parser hardening** | Decoder-side truncation (layers 20+ compute only trailing 128 rows); probabilistic DSpark draft sampling (~3.72 tok/step) & fused Markov rejection sampler; DSML tool-call recovery parser fixes. | `vllm_overlay/dsv41/model/trim.py`, `vllm_overlay/v1/worker/gpu/spec_decode/`, `vllm_overlay/parser/deepseek_v41.py` |
+
+---
+
+## Repository Structure
+
+```text
+vllm-dsv41-hetero-pp/
+├── Dockerfile              # Layers vllm_overlay/ + humming_overlay/ onto vLLM nightly cf5cea2
+├── docker-compose.yml      # Parameterized Compose deployment (defaults to 127.0.0.1)
+├── scripts/
+│   ├── build.sh            # Verifies humming MANIFEST MD5s, builds image, runs CPU-only import checks
+│   └── serve.sh            # Parameterized docker run launcher matching production v2r6f flags
+├── vllm_overlay/           # 160 modified/added vLLM modules (zero deleted upstream files)
+├── humming_overlay/        # 5 modified humming-kernels 0.1.19 files + MANIFEST + README
+├── tests/                  # 8 unit/parser/tokenizer/CUDA test files
+├── docs/
+│   ├── ARCHITECTURE.md     # Process-to-module map, boot checks, diagnostics, RAM tier contract
+│   ├── RETRO_EN.md         # Full 80-day engineering retrospective (English)
+│   └── RETRO_ZH.md         # Full 80-day engineering retrospective (Chinese)
+├── LICENSE                 # Apache License 2.0
+└── NOTICE                  # Upstream & community Apache-2.0 attributions
+```
 
 ---
 

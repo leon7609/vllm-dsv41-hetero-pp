@@ -1,11 +1,67 @@
+<div align="center">
+
 # vllm-dsv41-hetero-pp
 
-[English](README.md) | [架构说明](docs/ARCHITECTURE.md) | [完整技术复盘 (中文)](docs/RETRO_ZH.md) | [Retrospective (EN)](docs/RETRO_EN.md)
+**面向 DeepSeek-V4.1-Flash 的异构多卡（SM120 + SM80）流水线并行 vLLM 定制层**
 
-面向 **DeepSeek-V4.1-Flash** 的**异构多卡流水线并行（PP）vLLM 定制层**：跑在 Blackwell（SM120）与 Ampere GA100（SM80）混搭的单台工作站上，**无 NVLink、无 P2P**，在输出质量零损失的前提下将速度与并发负载能力提升 **2–3 倍**。
+*无 NVLink · 无 P2P · 单机 352 GB 异构显存 · 10K+ tok/s 冷 Prefill · 每周 250 亿输入 Token*
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![vLLM Base](https://img.shields.io/badge/vLLM_Base-cf5cea2_%28v0.34%29-informational)](https://github.com/vllm-project/vllm)
+[![Humming](https://img.shields.io/badge/humming--kernels-0.1.19-informational)](https://github.com/vllm-project/humming)
+[![Hardware](https://img.shields.io/badge/Pipeline-SM120_%2B_4x_SM80_%28PP%3D5%29-success)](#参考硬件与实测结果)
+
+[**English**](README.md) | **简体中文**
+
+[架构说明](docs/ARCHITECTURE.md) · [Humming 覆盖件](humming_overlay/README.md) · [完整技术复盘 (中文)](docs/RETRO_ZH.md) · [Retrospective (EN)](docs/RETRO_EN.md)
+
+</div>
+
+---
+
+## 项目背景
+
+跑满血版 **DeepSeek-V4.1-Flash**（100 万上下文、视觉全开、3 层 DSpark 投机解码、189 GB 磁盘 Engram 表）在单卡上很容易撞显存墙，而整机 8×H100 / B200 成本过高。
+
+本仓库开源我们生产稳定运行的 **`v2r6f` vLLM 定制覆盖层**：在单台工作站里用 **1× RTX PRO 6000（Blackwell SM120，96 GB）** 混搭 **4× CMP 170HX / GA100（Ampere SM80，每张按 64 GB / 70 SM 配置）**，在**无 NVLink、无 P2P**（级间 PCIe 约 1.6 GB/s）条件下跑五级流水线，相比 9 月首发基线将速度与负载能力提升 **2–3 倍**，且**输出质量零损失**。
+
+### 核心亮点
+
+1. **异构混搭打破显存墙** — Blackwell（96 GB）+ 4× GA100（各 64 GB）拼出 **352 GB 异构显存** + 104K 主机内存 KV 块 + NVMe 磁盘 Engram，在单台工作站内同时装下 100 万上下文、视觉与 **572 万 token 显存 KV 池**。
+2. **无 NVLink 照样突破 10K tok/s 长文 Prefill** — 在 1.6 GB/s PCIe 级间带宽下，将 128K 冷 prefill 从 5,064 提升到 **10,714 tok/s（2.1×）**，100 万 token 冷提示首字从 311 秒压缩到 **104 秒（3.0×）**。
+3. **生产级高负载且质量零妥协** — 实跑 **8 个重度编程 Agent 并发**（平均每请求输入 18.6 万 token），8 路满座聚合解码 **~560 tok/s**，每周处理 **250 亿输入 token**（97.8% 前缀缓存命中，下一轮首字约 0.7 秒）、**1.3 亿输出 token**，单日最高 **30,512 次请求**；**GPQA Diamond 93.4%**（NVIDIA 官方参照 92.8）。
 
 > **上游基线：** [`vllm/vllm-openai:nightly-cf5cea2da37d3dfed27d2e0aa3041c3e553c2d57`](https://github.com/vllm-project/vllm)（v0.34 分支点）+ [`humming-kernels` 0.1.19](https://github.com/vllm-project/humming)。  
-> **仓库范围：** 从稳定运行的最终生产版 `v2r6f` 直接导出（**160** 个修改/新增的 `vllm/` 模块 + **5** 个 `humming_overlay/` 文件 + **8** 个单元测试文件），不包含模型权重。
+> **仓库范围：** 从最终生产版 `v2r6f` 按现状导出（**160** 个修改/新增的 `vllm/` 模块 + **5** 个 `humming_overlay/` 文件 + **8** 个单元测试文件），不包含模型权重。
+
+---
+
+## 系统架构总览
+
+```mermaid
+flowchart LR
+    API["API 服务与 B2 引擎核心<br/>P（Prefill）+ D（Decode）双通道调度<br/>分段分词缓存 · GPU ∪ RAM 拼接查找"]
+    S0["PP0 · RTX PRO 6000 (SM120, 96 GB)<br/>第 0–11 层 · 词嵌入 · 视觉 · 磁盘 Engram"]
+    S1["PP1 · GA100 / CMP 170HX (SM80, 64 GB)<br/>第 12–19 层 · 滑窗尾巴缓存"]
+    S2["PP2 · GA100 / CMP 170HX (SM80, 64 GB)<br/>第 20–26 层 · 解码截断起点 (L20)"]
+    S3["PP3 · GA100 / CMP 170HX (SM80, 64 GB)<br/>第 27–33 层"]
+    S4["PP4 · GA100 / CMP 170HX (SM80, 64 GB)<br/>第 34–39 层 · DSpark 草稿 · 采样"]
+    RAM["主机内存二级 KV 缓存 (104K 块)<br/>双流全双工 D2H/H2D · 分片限速拷贝"]
+    NVME["NVMe 磁盘 Engram 表 (189 GB)<br/>主机免同步哈希 · 常驻 C 线程池"]
+
+    API --> S0
+    S0 -->|"拷贝引擎 /dev/shm 环"| S1
+    S1 -->|"拷贝引擎 /dev/shm 环"| S2
+    S2 -->|"拷贝引擎 /dev/shm 环"| S3
+    S3 -->|"拷贝引擎 /dev/shm 环"| S4
+    S4 -.->|"CUDA 流有序共享内存采样中继"| S0
+    NVME --> S0
+    RAM <--> S0
+    RAM <--> S1
+    RAM <--> S2
+    RAM <--> S3
+    RAM <--> S4
+```
 
 ---
 
@@ -26,8 +82,6 @@
 
 *\*9 月 214 tok/s 为 6 座合成并发测试，最终版 ~560 tok/s 为 8 座真实生产观察。*
 
-生产实跑（8 个重度 Agent 并发，平均每请求输入 18.6 万 token）：每周处理 **250 亿输入 token**（**97.8%** 前缀缓存命中，Agent 下一轮首字约 0.7 秒）、**1.3 亿输出 token**，单日最高 **30,512 次请求**。
-
 ---
 
 ## 六条优化线与源码对照
@@ -40,6 +94,28 @@
 | **4** | **长上下文 Prefill（破 10K tok/s）** | SM80 压缩 KV 按行并行解压聚合；top-k 前按块预筛；QG=2 与 INT8 稀疏索引；磁盘 Engram 主机哈希 + 常驻 C 线程池免同步异步 H2D。 | `vllm_overlay/models/deepseek_v41/common/ops/dsv41_g12a_gather.py`、`vllm_overlay/models/deepseek_v41/common/engram_neon.py`、`vllm_overlay/model_executor/layers/dsv41_idx_topk_blocks.py`、`vllm_overlay/v1/attention/ops/mqa_logits_triton.py` |
 | **5** | **三层 KV 缓存与显存管理** | 572 万 token 显存池 + 双流全双工主机内存二级缓存（显存 ∪ 内存拼接查找）+ 第 0–20 层滑窗尾巴缓存（路线 C）；分词分段缓存；拆小 SM120 临时张量与分配器重试监测。 | `vllm_overlay/dsv41/kv/`、`vllm_overlay/dsv41/frontend/billing.py`、`vllm_overlay/renderers/dsv41_token_cache.py`、`vllm_overlay/v1/worker/gpu/dsv41_kvx.py` |
 | **6** | **解码步长与解析器加固** | 第 20 层起解码器侧截断（每块只算后 128 行）；概率草稿采样（约 3.72 tok/步）与融合 Markov 采样内核；DSML 工具调用恢复解析器修复。 | `vllm_overlay/dsv41/model/trim.py`、`vllm_overlay/v1/worker/gpu/spec_decode/`、`vllm_overlay/parser/deepseek_v41.py` |
+
+---
+
+## 仓库目录结构
+
+```text
+vllm-dsv41-hetero-pp/
+├── Dockerfile              # 基于 vLLM nightly cf5cea2 叠加 vllm_overlay/ 与 humming_overlay/
+├── docker-compose.yml      # 参数化 Compose 部署模板（默认仅绑定 127.0.0.1）
+├── scripts/
+│   ├── build.sh            # 校验 humming MANIFEST MD5、构建镜像并做 CPU 导入自检
+│   └── serve.sh            # 参数化 docker run 启动脚本（与生产 v2r6f 启动参数一致）
+├── vllm_overlay/           # 160 个修改/新增的 vLLM 模块（相对上游零删除）
+├── humming_overlay/        # 5 个修改的 humming-kernels 0.1.19 文件 + MANIFEST + README
+├── tests/                  # 8 个解析器 / Anthropic / 分词器 / CUDA 单元测试
+├── docs/
+│   ├── ARCHITECTURE.md     # 进程模块对照、启动校验、诊断变量与主机内存 KV 契约
+│   ├── RETRO_ZH.md         # 80 天完整技术复盘（中文）
+│   └── RETRO_EN.md         # 80 天完整技术复盘（英文）
+├── LICENSE                 # Apache License 2.0
+└── NOTICE                  # 上游与社区 Apache-2.0 归属声明
+```
 
 ---
 
